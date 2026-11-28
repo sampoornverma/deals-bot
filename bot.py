@@ -197,8 +197,10 @@ def acquire_single_instance_lock():
 
 # ================= DATABASE SETUP & ANTI-DUPLICATION =================
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
     cursor = conn.cursor()
+    cursor.execute("PRAGMA journal_mode=WAL;")
+    cursor.execute("PRAGMA busy_timeout=30000;")
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS posted_deals (
             id TEXT PRIMARY KEY,
@@ -214,40 +216,46 @@ def init_db():
 
 
 def is_already_posted(deal_id, title=None):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=30.0)
+        cursor = conn.cursor()
 
-    # 1. Exact ID check
-    cursor.execute("SELECT 1 FROM posted_deals WHERE id = ?", (deal_id,))
-    if cursor.fetchone() is not None:
-        conn.close()
-        return True
-
-    # 2. Duplicate Title check (last 12 hours)
-    if title and len(title.strip()) >= 4:
-        clean = title.strip().lower()
-        cursor.execute("""
-            SELECT 1 FROM posted_deals 
-            WHERE LOWER(title) = ? 
-            AND created_at >= datetime('now', '-12 hours')
-        """, (clean,))
+        # 1. Exact ID check
+        cursor.execute("SELECT 1 FROM posted_deals WHERE id = ?", (deal_id,))
         if cursor.fetchone() is not None:
             conn.close()
             return True
 
-    conn.close()
+        # 2. Duplicate Title check (last 12 hours)
+        if title and len(title.strip()) >= 4:
+            clean = title.strip().lower()
+            cursor.execute("""
+                SELECT 1 FROM posted_deals 
+                WHERE LOWER(title) = ? 
+                AND created_at >= datetime('now', '-12 hours')
+            """, (clean,))
+            if cursor.fetchone() is not None:
+                conn.close()
+                return True
+
+        conn.close()
+    except Exception as e:
+        print(f"[!] DB read warning: {e}")
     return False
 
 
 def mark_as_posted(deal_id, title, orig_url, aff_url):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute(
-        "INSERT OR IGNORE INTO posted_deals (id, title, original_url, affiliate_url) VALUES (?, ?, ?, ?)",
-        (deal_id, title, orig_url, aff_url)
-    )
-    conn.commit()
-    conn.close()
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=30.0)
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT OR IGNORE INTO posted_deals (id, title, original_url, affiliate_url) VALUES (?, ?, ?, ?)",
+            (deal_id, title, orig_url, aff_url)
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"[!] DB write warning: {e}")
 
 
 # ================= BRAND & APPAREL LOGIC =================
@@ -710,134 +718,139 @@ def run_deal_engine(once=False, limit=None, deep=True):
     round_index = 0
 
     while True:
-        round_index += 1
-        # Deep paginate on round 1 and every 10th round
-        is_deep_round = deep and (round_index == 1 or round_index % 10 == 0)
+        try:
+            round_index += 1
+            # Deep paginate on round 1 and every 10th round
+            is_deep_round = deep and (round_index == 1 or round_index % 10 == 0)
 
-        print(f"\n🔍 [{time.strftime('%X')}] Scanning all {len(MONITORED_SOURCES)} channels (Deep: {is_deep_round})...")
+            print(f"\n🔍 [{time.strftime('%X')}] Scanning all {len(MONITORED_SOURCES)} channels (Deep: {is_deep_round})...")
 
-        # 1. Parallel channel fetch
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            channel_results = list(executor.map(lambda ch: scan_channel_deals(ch, deep=is_deep_round), MONITORED_SOURCES))
+            # 1. Parallel channel fetch
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                channel_results = list(executor.map(lambda ch: scan_channel_deals(ch, deep=is_deep_round), MONITORED_SOURCES))
 
-        all_deals = [d for sublist in channel_results for d in sublist]
-        deals_in_round = 0
+            all_deals = [d for sublist in channel_results for d in sublist]
+            deals_in_round = 0
 
-        # 2. Process Deals
-        for d in all_deals:
-            post_dedup = f"POST_{d['post_id']}"
+            # 2. Process Deals
+            for d in all_deals:
+                post_dedup = f"POST_{d['post_id']}"
 
-            if post_dedup in seen_in_batch or is_already_posted(post_dedup):
-                continue
-            seen_in_batch.add(post_dedup)
-
-            if d["product_name"] and d["product_name"].lower() in seen_in_batch:
-                continue
-
-            raw_link = d["raw_link"]
-            aff_link, item_id, store_type = convert_to_affiliate(raw_link)
-
-            if store_type == "other":
-                mark_as_posted(post_dedup, "Ignored_NonStore", raw_link, aff_link)
-                continue
-
-            if item_id:
-                id_key = f"{store_type.upper()}_{item_id}"
-                if id_key in seen_in_batch or is_already_posted(id_key):
-                    mark_as_posted(post_dedup, "Ignored_DuplicateID", raw_link, aff_link)
+                if post_dedup in seen_in_batch or is_already_posted(post_dedup):
                     continue
-                seen_in_batch.add(id_key)
+                seen_in_batch.add(post_dedup)
 
-            product_name = d["product_name"]
-            current_price = d["current_price"]
-            original_price = d["original_price"]
-            img_url = d["image_url"]
+                if d["product_name"] and d["product_name"].lower() in seen_in_batch:
+                    continue
 
-            if store_type == "amazon" and item_id:
-                product_name, current_price, original_price, img_url = enrich_amazon_deal(
-                    asin=item_id,
-                    title=product_name,
+                raw_link = d["raw_link"]
+                aff_link, item_id, store_type = convert_to_affiliate(raw_link)
+
+                if store_type == "other":
+                    mark_as_posted(post_dedup, "Ignored_NonStore", raw_link, aff_link)
+                    continue
+
+                if item_id:
+                    id_key = f"{store_type.upper()}_{item_id}"
+                    if id_key in seen_in_batch or is_already_posted(id_key):
+                        mark_as_posted(post_dedup, "Ignored_DuplicateID", raw_link, aff_link)
+                        continue
+                    seen_in_batch.add(id_key)
+
+                product_name = d["product_name"]
+                current_price = d["current_price"]
+                original_price = d["original_price"]
+                img_url = d["image_url"]
+
+                if store_type == "amazon" and item_id:
+                    product_name, current_price, original_price, img_url = enrich_amazon_deal(
+                        asin=item_id,
+                        title=product_name,
+                        current_price=current_price,
+                        mrp=original_price,
+                        img_url=img_url
+                    )
+
+                # Quality Check 1: Skip unbranded / small-brand clothing & footwear
+                if is_small_brand_apparel(d["raw_text"], product_name):
+                    mark_as_posted(post_dedup, "Ignored_SmallBrandApparel", raw_link, aff_link)
+                    continue
+
+                # Detect brand for highlighting
+                detected_brand = detect_reputable_brand(d["raw_text"], product_name)
+
+                # Quality Check 2: Valid 2-3 word product title
+                if not product_name or len(product_name.strip()) < 3:
+                    mark_as_posted(post_dedup, "Ignored_ShortTitle", raw_link, aff_link)
+                    continue
+
+                clean_title = product_name.strip().lower()
+                if clean_title in seen_in_batch or is_already_posted(post_dedup, title=clean_title):
+                    mark_as_posted(post_dedup, "Ignored_DuplicateTitle", raw_link, aff_link)
+                    continue
+                seen_in_batch.add(clean_title)
+
+                status = get_deal_status(d["raw_text"], current_price, original_price)
+
+                # Exact Flipkart Price Comparison (only if same product, quantity & size found)
+                flipkart_price = None
+                if store_type == "amazon":
+                    flipkart_price = find_exact_flipkart_price(
+                        brand=detected_brand,
+                        product_title=product_name,
+                        full_text=f"{d['raw_text']} {product_name}"
+                    )
+
+                print(f"\n⚡ NEW UNIQUE DEEP DEAL:")
+                print(f"   📦 Product:        {product_name}")
+                if detected_brand:
+                    print(f"   🏷️ Brand:          {detected_brand}")
+                print(f"   💰 Current Price:   {current_price or 'Discounted'}")
+                print(f"   ❌ Original Price:  {original_price or 'MRP'}")
+                if flipkart_price:
+                    print(f"   📊 Flipkart Price:  {flipkart_price}")
+                print(f"   ⚡ Status:          {status}")
+                print(f"   🛒 Link:            {aff_link}")
+
+                sent = send_deal_to_telegram(
+                    product_name=product_name,
                     current_price=current_price,
-                    mrp=original_price,
-                    img_url=img_url
-                )
-
-            # Quality Check 1: Skip unbranded / small-brand clothing & footwear
-            if is_small_brand_apparel(d["raw_text"], product_name):
-                mark_as_posted(post_dedup, "Ignored_SmallBrandApparel", raw_link, aff_link)
-                continue
-
-            # Detect brand for highlighting
-            detected_brand = detect_reputable_brand(d["raw_text"], product_name)
-
-            # Quality Check 2: Valid 2-3 word product title
-            if not product_name or len(product_name.strip()) < 3:
-                mark_as_posted(post_dedup, "Ignored_ShortTitle", raw_link, aff_link)
-                continue
-
-            clean_title = product_name.strip().lower()
-            if clean_title in seen_in_batch or is_already_posted(post_dedup, title=clean_title):
-                mark_as_posted(post_dedup, "Ignored_DuplicateTitle", raw_link, aff_link)
-                continue
-            seen_in_batch.add(clean_title)
-
-            status = get_deal_status(d["raw_text"], current_price, original_price)
-
-            # Exact Flipkart Price Comparison (only if same product, quantity & size found)
-            flipkart_price = None
-            if store_type == "amazon":
-                flipkart_price = find_exact_flipkart_price(
+                    original_price=original_price,
+                    status=status,
+                    link=aff_link,
                     brand=detected_brand,
-                    product_title=product_name,
-                    full_text=f"{d['raw_text']} {product_name}"
+                    flipkart_price=flipkart_price,
+                    image_url=img_url
                 )
 
-            print(f"\n⚡ NEW UNIQUE DEEP DEAL:")
-            print(f"   📦 Product:        {product_name}")
-            if detected_brand:
-                print(f"   🏷️ Brand:          {detected_brand}")
-            print(f"   💰 Current Price:   {current_price or 'Discounted'}")
-            print(f"   ❌ Original Price:  {original_price or 'MRP'}")
-            if flipkart_price:
-                print(f"   📊 Flipkart Price:  {flipkart_price}")
-            print(f"   ⚡ Status:          {status}")
-            print(f"   🛒 Link:            {aff_link}")
+                if sent:
+                    print("   ✅ Sent ONE clean deal to Telegram!")
+                    deals_in_round += 1
+                    posted_count += 1
+                else:
+                    print("   ❌ Telegram delivery failed.")
 
-            sent = send_deal_to_telegram(
-                product_name=product_name,
-                current_price=current_price,
-                original_price=original_price,
-                status=status,
-                link=aff_link,
-                brand=detected_brand,
-                flipkart_price=flipkart_price,
-                image_url=img_url
-            )
+                mark_as_posted(post_dedup, product_name, raw_link, aff_link)
+                if item_id:
+                    mark_as_posted(f"{store_type.upper()}_{item_id}", product_name, raw_link, aff_link)
 
-            if sent:
-                print("   ✅ Sent ONE clean deal to Telegram!")
-                deals_in_round += 1
-                posted_count += 1
-            else:
-                print("   ❌ Telegram delivery failed.")
+                time.sleep(1)
 
-            mark_as_posted(post_dedup, product_name, raw_link, aff_link)
-            if item_id:
-                mark_as_posted(f"{store_type.upper()}_{item_id}", product_name, raw_link, aff_link)
+                if limit and posted_count >= limit:
+                    print(f"\n🎯 Reached limit of {limit}. Stopping.")
+                    return
 
-            time.sleep(1)
+            if deals_in_round == 0:
+                print(f"💤 All deals up-to-date. Re-checking channels in {CHECK_INTERVAL_SECONDS}s...")
 
-            if limit and posted_count >= limit:
-                print(f"\n🎯 Reached limit of {limit}. Stopping.")
-                return
+            if once:
+                break
 
-        if deals_in_round == 0:
-            print(f"💤 All deals up-to-date. Re-checking channels in {CHECK_INTERVAL_SECONDS}s...")
+            time.sleep(CHECK_INTERVAL_SECONDS)
 
-        if once:
-            break
-
-        time.sleep(CHECK_INTERVAL_SECONDS)
+        except Exception as e:
+            print(f"\n⚠️ Engine cycle encountered unexpected error: {e}. Auto-recovering in {CHECK_INTERVAL_SECONDS}s...")
+            time.sleep(CHECK_INTERVAL_SECONDS)
 
 
 if __name__ == "__main__":

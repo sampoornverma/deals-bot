@@ -41,11 +41,13 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         return
 
 def start_bot_thread():
-    print("[*] Starting Deals Bot engine in background thread...")
-    try:
-        run_deal_engine(once=False, deep=True)
-    except Exception as e:
-        print(f"[!] Bot engine encountered error: {e}")
+    while True:
+        try:
+            print("[*] Starting Deals Bot engine in background thread...")
+            run_deal_engine(once=False, deep=True)
+        except Exception as e:
+            print(f"[!] Bot engine encountered error: {e}. Auto-restarting in 5s...")
+            time.sleep(5)
 
 if __name__ == "__main__":
     # 1. Start Deals Bot in background daemon thread
