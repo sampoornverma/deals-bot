@@ -1,0 +1,849 @@
+#!/usr/bin/env python3
+"""
+=============================================================================
+🛍️ DEEP-SEARCH AUTOMATED TELEGRAM LOOT & AFFILIATE DEALS BOT
+=============================================================================
+Features:
+- DEEP SEARCH: Paginates through telegram channel history (?before=) for hidden loot deals.
+- BRAND FILTER: Strictly filters clothing & footwear to only verified reputable brands.
+- BRAND BADGE: Highlights the verified brand name in the Telegram card.
+- ANTI-DUPLICATION: Locks single process & checks ASIN, PID, and 12-hour title history.
+- AFFILIATE CONVERTER: Converts all links to your Amazon tag 'ultimatede0f0-21'.
+=============================================================================
+"""
+
+import os
+import re
+import sys
+import time
+import fcntl
+import sqlite3
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+import requests
+from bs4 import BeautifulSoup
+from dotenv import load_dotenv
+
+# Base Directory & Configuration
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, "config.env"))
+
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+AMAZON_AFFILIATE_TAG = os.getenv("AMAZON_AFFILIATE_TAG", "ultimatede0f0-21").strip()
+FLIPKART_AFFILIATE_ID = os.getenv("FLIPKART_AFFILIATE_ID", "").strip()
+USE_EARNKARO = os.getenv("USE_EARNKARO", "false").lower() == "true"
+EARNKARO_PREFIX = os.getenv("EARNKARO_PREFIX", "https://topdeal.app.link/?url=").strip()
+CHECK_INTERVAL_SECONDS = int(os.getenv("CHECK_INTERVAL_SECONDS", "5"))
+
+# Monitored channels including top brand fashion & footwear networks
+MONITORED_SOURCES = [
+    # Top verified deal channels
+    "TodayPriceDrop",
+    "idoffers",
+    "deals_junction",
+    "lootdealsapp",
+    "AtoZMartDeals",
+    "GrabOnIndiaOfficial",
+    "OfferLootApp",
+    "apnaoffers",
+    # Dedicated Brand Fashion & Footwear channels
+    "shoes_loot_deals",
+    "clothing_loot_deals",
+    "myntra_deals_offers",
+    "ajio_loot_deals",
+    "loot_alerts",
+    "amazon_flipkart_deals_loot"
+]
+
+DB_PATH = os.path.join(BASE_DIR, "deals_history.db")
+LOCK_FILE = "/tmp/deals_bot_instance.lock"
+lock_fd = None
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+}
+
+STOP_WORDS = {
+    'upto', 'up', 'to', 'on', 'apply', 'coupon', 'code', 'discount', 'flat', 'off',
+    'amazon', 'flipkart', 'buy', 'loot', 'deal', 'deals', 'grab', 'steal', 'new',
+    'free', 'price', 'glitch', 'error', 'at', 'for', 'all', 'sizes', 'size', 'pack',
+    'set', 'of', 'in', 'with', 'and', 'the', 'rs', 'mrp', 'delivery', 'extra', 'get',
+    'black', 'friday', 'sale', 'special', 'product', 'ending', 'soon', 'todaypricedrop',
+    'today', 'drop', 'alert', 'hot', 'this', 'incredible', 'just', 'from', 'now'
+}
+
+CLOTHING_FOOTWEAR_KEYWORDS = {
+    'tshirt', 't-shirt', 'shirt', 'shirts', 'jeans', 'trouser', 'trousers', 'pants', 'pant',
+    'shorts', 'boxer', 'boxers', 'brief', 'briefs', 'panty', 'panties', 'bra', 'bras', 'lingerie',
+    'innerwear', 'undergarment', 'undergarments', 'trackpant', 'trackpants', 'track pant',
+    'hoodie', 'hoodies', 'sweatshirt', 'sweatshirts', 'jacket', 'jackets', 'sweater', 'sweaters',
+    'kurta', 'kurtas', 'kurti', 'kurtis', 'saree', 'sarees', 'lehenga', 'dress', 'dresses',
+    'top', 'tops', 'tunic', 'pyjama', 'pyjamas', 'nightwear', 'socks', 'sock', 'leggings',
+    'legging', 'jegging', 'jeggings', 'polo', 'swimwear', 'activewear', 'gym wear',
+    'shoe', 'shoes', 'sneaker', 'sneakers', 'sandal', 'sandals', 'slipper', 'slippers',
+    'flip flop', 'flipflops', 'flip-flop', 'loafer', 'loafers', 'boot', 'boots', 'clog',
+    'clogs', 'footwear', 'slides', 'slide', 'heels', 'flats', 'chappal', 'chappals'
+}
+
+REPUTABLE_BRANDS_MAP = {
+    'nike': 'Nike',
+    'puma': 'Puma',
+    'adidas': 'Adidas',
+    'reebok': 'Reebok',
+    'under armour': 'Under Armour',
+    'asics': 'Asics',
+    'skechers': 'Skechers',
+    'fila': 'Fila',
+    'new balance': 'New Balance',
+    'lotto': 'Lotto',
+    'hummel': 'Hummel',
+    'converse': 'Converse',
+    'vans': 'Vans',
+    'columbia': 'Columbia',
+    'crocs': 'Crocs',
+    'bata': 'Bata',
+    'woodland': 'Woodland',
+    'red tape': 'Red Tape',
+    'red chief': 'Red Chief',
+    'sparx': 'Sparx',
+    'campus': 'Campus',
+    'asian': 'Asian',
+    'clarks': 'Clarks',
+    'hush puppies': 'Hush Puppies',
+    'lee cooper': 'Lee Cooper',
+    'liberty': 'Liberty',
+    'action': 'Action',
+    'metro': 'Metro',
+    'mochi': 'Mochi',
+    'levis': "Levi's",
+    "levi's": "Levi's",
+    'pepe jeans': 'Pepe Jeans',
+    'pepe': 'Pepe Jeans',
+    'wrangler': 'Wrangler',
+    'lee': 'Lee',
+    'flying machine': 'Flying Machine',
+    'spykar': 'Spykar',
+    'mufti': 'Mufti',
+    'killer': 'Killer',
+    'jack & jones': 'Jack & Jones',
+    'jack jones': 'Jack & Jones',
+    'us polo': 'U.S. Polo Assn.',
+    'u s polo': 'U.S. Polo Assn.',
+    'uspa': 'U.S. Polo Assn.',
+    'tommy hilfiger': 'Tommy Hilfiger',
+    'calvin klein': 'Calvin Klein',
+    'superdry': 'Superdry',
+    'gap': 'GAP',
+    'benetton': 'United Colors of Benetton',
+    'ucb': 'United Colors of Benetton',
+    'allen solly': 'Allen Solly',
+    'peter england': 'Peter England',
+    'van heusen': 'Van Heusen',
+    'louis philippe': 'Louis Philippe',
+    'arrow': 'Arrow',
+    'blackberrys': 'Blackberrys',
+    'park avenue': 'Park Avenue',
+    'raymond': 'Raymond',
+    'colorplus': 'ColorPlus',
+    'rare rabbit': 'Rare Rabbit',
+    'snitch': 'Snitch',
+    'monte carlo': 'Monte Carlo',
+    'john players': 'John Players',
+    'zara': 'Zara',
+    'h&m': 'H&M',
+    'marks & spencer': 'Marks & Spencer',
+    'm&s': 'Marks & Spencer',
+    'forever 21': 'Forever 21',
+    'mango': 'Mango',
+    'biba': 'Biba',
+    'aurelia': 'Aurelia',
+    'fabindia': 'Fabindia',
+    'global desi': 'Global Desi',
+    'soch': 'Soch',
+    'libas': 'Libas',
+    'manyavar': 'Manyavar',
+    'mohey': 'Mohey',
+    'w for woman': 'W for Woman',
+    'rangriti': 'Rangriti',
+    'jockey': 'Jockey',
+    'enamor': 'Enamor',
+    'zivame': 'Zivame',
+    'clovia': 'Clovia',
+    'amante': 'Amante',
+    'dollar': 'Dollar',
+    'rupa': 'Rupa',
+    'lux': 'Lux',
+    'bodycare': 'Bodycare',
+    'xyxx': 'XYXX',
+    'macroman': 'Macroman'
+}
+
+
+# ================= SINGLE-INSTANCE PROCESS LOCK =================
+def acquire_single_instance_lock():
+    """Ensures only ONE instance of the bot runs on the system."""
+    global lock_fd
+    try:
+        lock_fd = open(LOCK_FILE, "w")
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (IOError, BlockingIOError):
+        print("[!] Another instance of deals_bot is already running. Exiting.")
+        sys.exit(0)
+
+
+# ================= DATABASE SETUP & ANTI-DUPLICATION =================
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS posted_deals (
+            id TEXT PRIMARY KEY,
+            title TEXT,
+            original_url TEXT,
+            affiliate_url TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_title ON posted_deals(title)")
+    conn.commit()
+    conn.close()
+
+
+def is_already_posted(deal_id, title=None):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+
+    # 1. Exact ID check
+    cursor.execute("SELECT 1 FROM posted_deals WHERE id = ?", (deal_id,))
+    if cursor.fetchone() is not None:
+        conn.close()
+        return True
+
+    # 2. Duplicate Title check (last 12 hours)
+    if title and len(title.strip()) >= 4:
+        clean = title.strip().lower()
+        cursor.execute("""
+            SELECT 1 FROM posted_deals 
+            WHERE LOWER(title) = ? 
+            AND created_at >= datetime('now', '-12 hours')
+        """, (clean,))
+        if cursor.fetchone() is not None:
+            conn.close()
+            return True
+
+    conn.close()
+    return False
+
+
+def mark_as_posted(deal_id, title, orig_url, aff_url):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute(
+        "INSERT OR IGNORE INTO posted_deals (id, title, original_url, affiliate_url) VALUES (?, ?, ?, ?)",
+        (deal_id, title, orig_url, aff_url)
+    )
+    conn.commit()
+    conn.close()
+
+
+# ================= BRAND & APPAREL LOGIC =================
+def detect_reputable_brand(raw_text, product_name):
+    """Detects if a product belongs to a verified reputable brand."""
+    normalized = re.sub(r'[^a-z0-9\s]', ' ', f"{raw_text} {product_name}".lower())
+    for b_key, b_display in sorted(REPUTABLE_BRANDS_MAP.items(), key=lambda x: -len(x[0])):
+        pattern = r'\b' + re.escape(b_key) + r'\b'
+        if re.search(pattern, normalized):
+            return b_display
+    return None
+
+
+def is_small_brand_apparel(raw_text, product_name):
+    """
+    Blocks clothing and footwear from unknown/unbranded small sellers.
+    Returns True to block, False to allow.
+    """
+    normalized = re.sub(r'[^a-z0-9\s]', ' ', f"{raw_text} {product_name}".lower())
+
+    is_apparel = False
+    for kw in CLOTHING_FOOTWEAR_KEYWORDS:
+        if re.search(r'\b' + re.escape(kw) + r'\b', normalized):
+            is_apparel = True
+            break
+
+    if not is_apparel:
+        return False  # Non-clothing/shoes items (tech, beauty, home) -> Always allow!
+
+    # For clothing & shoes: allow ONLY if from a reputable brand
+    brand = detect_reputable_brand(raw_text, product_name)
+    if brand:
+        return False  # Reputable brand -> Allow!
+
+    # Unknown/small brand clothing or shoes -> Block!
+    return True
+
+
+# ================= CLEAN PRODUCT NAME (STRICTLY 2-3 WORDS) =================
+def clean_product_name(raw_text):
+    """Formats product title down to 2-3 essential words."""
+    if not raw_text:
+        return ""
+
+    text = raw_text.split("\n")[0].strip()
+    text = re.sub(r'[^\w\s\-\.\'\(\)]', ' ', text)
+    text = re.split(r'[@\(\[\{\|]|(?:at|for)\s*(?:rs\.?|₹|\d)|https?', text, flags=re.IGNORECASE)[0]
+    text = re.sub(r'[\:\-\_\.\,\/]', ' ', text)
+
+    words = []
+    for w in text.split():
+        clean_w = w.strip()
+        if len(clean_w) > 1 and not clean_w.isdigit() and clean_w.lower() not in STOP_WORDS:
+            words.append(clean_w)
+
+    if words:
+        return " ".join(words[:3]).title()
+    return ""
+
+
+# ================= PRICE & MRP EXTRACTION =================
+def extract_prices(text):
+    current_price = None
+    original_price = None
+
+    # Case 1: Arrow discount format: ₹895 → ₹595 or 895 -> 595
+    arrow_m = re.search(r'(?:₹|rs\.?)\s*([\d,]+)\s*(?:→|->|to)\s*(?:₹|rs\.?)\s*([\d,]+)', text, re.IGNORECASE)
+    if arrow_m:
+        original_price = f"₹{arrow_m.group(1)}"
+        current_price = f"₹{arrow_m.group(2)}"
+        return current_price, original_price
+
+    # Case 2: Explicit MRP
+    mrp_m = re.search(r'(?:mrp|m\.r\.p|actual|was)[:\s]*(?:₹|rs\.?)?\s*([\d,]+)', text, re.IGNORECASE)
+    if mrp_m:
+        original_price = f"₹{mrp_m.group(1)}"
+
+    # Case 3: Price marked with @ or at or for
+    at_m = re.search(r'(?:@|at\s+|for\s+)(?:₹|rs\.?)?\s*([\d,]+)', text, re.IGNORECASE)
+    if at_m:
+        current_price = f"₹{at_m.group(1)}"
+
+    # Case 4: GRAB 88 : or LOOT 199 :
+    if not current_price:
+        grab_m = re.search(r'(?:grab|loot|deal)\s+(\d{2,5})\s*:', text, re.IGNORECASE)
+        if grab_m:
+            current_price = f"₹{grab_m.group(1)}"
+
+    # Case 5: Standard ₹ or Rs price
+    if not current_price:
+        p_m = re.search(r'(?:₹|rs\.?)\s*([\d,]+)', text, re.IGNORECASE)
+        if p_m:
+            current_price = f"₹{p_m.group(1)}"
+
+    return current_price, original_price
+
+
+# ================= DEAL STATUS CLASSIFICATION =================
+def get_deal_status(text, current_price_str, mrp_str):
+    lower = text.lower()
+
+    if any(k in lower for k in ["glitch", "error", "bug", "mistake", "mismatch", "90%", "95%"]):
+        return "Price Mismatch / Mistake 🚨"
+
+    try:
+        if current_price_str and mrp_str:
+            cp = float(re.sub(r'[^\d.]', '', current_price_str))
+            mp = float(re.sub(r'[^\d.]', '', mrp_str))
+            if mp > 0:
+                discount = ((mp - cp) / mp) * 100
+                if discount >= 85:
+                    return "Price Mismatch / Mistake 🚨"
+                elif discount >= 65:
+                    return "Ultimate One-Time Deal 🔥"
+    except Exception:
+        pass
+
+    if any(k in lower for k in ["loot", "steal", "lowest", "flash", "80%", "75%"]):
+        return "Ultimate One-Time Deal 🔥"
+
+    return "Special Limited Deal ⚡"
+
+
+# ================= IDENTIFIER EXTRACTION & AFFILIATE CONVERTER =================
+def unshorten_url(url):
+    try:
+        r = requests.get(url, allow_redirects=True, headers=HEADERS, timeout=6)
+        return r.url
+    except Exception:
+        return url
+
+
+def extract_amazon_asin(url):
+    patterns = [
+        r'/(?:dp|gp/product|d)/([A-Z0-9]{10})',
+        r'[?&]asin=([A-Z0-9]{10})',
+        r'/([A-Z0-9]{10})(?:/|\?|$)'
+    ]
+    for p in patterns:
+        m = re.search(p, url, re.IGNORECASE)
+        if m:
+            candidate = m.group(1).upper()
+            if len(candidate) == 10:
+                return candidate
+    return None
+
+
+def extract_flipkart_pid(url):
+    m = re.search(r'[?&]pid=([A-Z0-9]{16})', url, re.IGNORECASE)
+    if m:
+        return m.group(1).upper()
+    m2 = re.search(r'/p/itm([a-z0-9]+)', url, re.IGNORECASE)
+    if m2:
+        return f"ITM{m2.group(1).upper()}"
+    return None
+
+
+def enrich_amazon_deal(asin, title=None, current_price=None, mrp=None, img_url=None):
+    url = f"https://www.amazon.in/dp/{asin}"
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=5)
+        if r.status_code == 200:
+            soup = BeautifulSoup(r.text, "html.parser")
+            if not title or len(title) < 4:
+                t_el = soup.find("span", id="productTitle")
+                if t_el:
+                    clean = clean_product_name(t_el.text.strip())
+                    if clean:
+                        title = clean
+                if not title:
+                    t_tag = soup.find("title")
+                    if t_tag:
+                        clean = clean_product_name(t_tag.text.strip())
+                        if clean:
+                            title = clean
+
+            if not mrp:
+                mrp_m = re.search(r'M\.R\.P\.?[:\s]*₹?\s*([\d,]+)', r.text, re.IGNORECASE)
+                if mrp_m:
+                    mrp = f"₹{mrp_m.group(1)}"
+
+            if not current_price:
+                cp_m = re.search(r'priceToPay.*?class="a-price-whole">([\d,]+)', r.text)
+                if cp_m:
+                    current_price = f"₹{cp_m.group(1)}"
+
+            if not img_url:
+                img_el = soup.find("img", id="landingImage")
+                if img_el:
+                    img_url = img_el.get("src") or img_el.get("data-old-hires")
+    except Exception:
+        pass
+
+    return title, current_price, mrp, img_url
+
+
+def convert_to_affiliate(raw_url):
+    full_url = unshorten_url(raw_url)
+
+    # 1. Amazon Link
+    if any(k in full_url.lower() for k in ["amazon.in", "amzn.", "amazon.com"]):
+        asin = extract_amazon_asin(full_url)
+        if asin:
+            return f"https://www.amazon.in/dp/{asin}?tag={AMAZON_AFFILIATE_TAG}", asin, "amazon"
+        else:
+            parsed = urllib.parse.urlparse(full_url)
+            query = urllib.parse.parse_qs(parsed.query)
+            query["tag"] = [AMAZON_AFFILIATE_TAG]
+            query.pop("ascsubtag", None)
+            new_query = urllib.parse.urlencode(query, doseq=True)
+            return urllib.parse.urlunparse(parsed._replace(query=new_query)), None, "amazon"
+
+    # 2. Flipkart Link
+    elif "flipkart.com" in full_url or "fkrt.it" in full_url:
+        pid = extract_flipkart_pid(full_url)
+        if USE_EARNKARO:
+            return f"{EARNKARO_PREFIX}{urllib.parse.quote(full_url)}", pid, "flipkart"
+        elif FLIPKART_AFFILIATE_ID:
+            parsed = urllib.parse.urlparse(full_url)
+            query = urllib.parse.parse_qs(parsed.query)
+            query["affid"] = [FLIPKART_AFFILIATE_ID]
+            new_query = urllib.parse.urlencode(query, doseq=True)
+            return urllib.parse.urlunparse(parsed._replace(query=new_query)), pid, "flipkart"
+        return full_url, pid, "flipkart"
+
+    return full_url, None, "other"
+
+
+# ================= FLIPKART EXACT PRICE LOOKUP =================
+def extract_specs(text):
+    """Extracts volume (ml/l), weight (g/kg), count, wattage, or pack size."""
+    specs = []
+    v_m = re.findall(r'\b(\d+(?:\.\d+)?\s*(?:ml|ltr|l|kg|g|gm|watt|w|count))\b', text, re.IGNORECASE)
+    for s in v_m:
+        specs.append(re.sub(r'\s+', '', s.lower()))
+    p_m = re.search(r'\b(?:pack|set)\s*of\s*(\d+)\b', text, re.IGNORECASE)
+    if p_m:
+        specs.append(f'packof{p_m.group(1)}')
+    return list(set(specs))
+
+
+def find_exact_flipkart_price(brand, product_title, full_text):
+    """
+    Searches Flipkart for the exact product.
+    Strictly verifies that Brand, Product Title, and Size/Quantity/Pack match
+    before returning the Flipkart price.
+    """
+    specs = extract_specs(f"{product_title} {full_text}")
+
+    clean_title = re.sub(r'[^\w\s]', ' ', product_title)
+    words = [w for w in clean_title.split() if len(w) > 2][:4]
+
+    query_parts = []
+    if brand and brand.lower() not in ' '.join(words).lower():
+        query_parts.append(brand)
+    query_parts.extend(words)
+    if specs:
+        query_parts.append(specs[0])
+
+    query = ' '.join(query_parts)
+    url = f"https://www.flipkart.com/search?q={requests.utils.quote(query)}"
+
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=4)
+        if r.status_code != 200:
+            return None
+
+        soup = BeautifulSoup(r.text, "html.parser")
+        cards = soup.find_all("div", attrs={"data-id": True})
+
+        for c in cards[:4]:
+            card_text = c.get_text(separator=' ').lower()
+            norm_card = re.sub(r'\s+', '', card_text)
+
+            # 1. Brand match if known
+            if brand and brand.lower() not in card_text:
+                continue
+
+            # 2. Key model words match (at least 2 words)
+            matched_words = sum(1 for w in words if w.lower() in card_text)
+            if matched_words < min(2, len(words)):
+                continue
+
+            # 3. Exact Spec / Quantity match (Crucial: same quantity & same size)
+            if specs:
+                has_spec_match = False
+                for sp in specs:
+                    if sp in norm_card or re.search(r'\b' + re.escape(sp) + r'\b', card_text):
+                        has_spec_match = True
+                        break
+                if not has_spec_match:
+                    continue
+
+            p_m = re.search(r'₹([\d,]+)', c.get_text())
+            if p_m:
+                return f"₹{p_m.group(1)}"
+    except Exception:
+        pass
+
+    return None
+
+
+# ================= CLEAN TELEGRAM SENDER =================
+def send_deal_to_telegram(product_name, current_price, original_price, status, link, brand=None, flipkart_price=None, image_url=None):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return False
+
+    orig_display = f"<s>{original_price}</s>" if original_price else "<s>Higher MRP</s>"
+    curr_display = current_price if current_price else "Special Price"
+
+    lines = [
+        f"📦 <b>{product_name}</b>"
+    ]
+    if brand:
+        lines.append(f"🏷️ <b>Brand:</b> {brand}")
+
+    lines.extend([
+        f"",
+        f"💰 <b>Current Price:</b> {curr_display}",
+        f"❌ <b>Original Price:</b> {orig_display}"
+    ])
+    if flipkart_price:
+        lines.append(f"📊 <b>Flipkart Price:</b> {flipkart_price}")
+
+    lines.extend([
+        f"⚡ <b>Status:</b> {status}",
+        f"",
+        f"🛒 <a href='{link}'>👉 Click Here to Buy</a>"
+    ])
+    caption = "\n".join(lines)
+
+    if image_url:
+        url_photo = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
+        payload = {
+            "chat_id": TELEGRAM_CHAT_ID,
+            "photo": image_url,
+            "caption": caption,
+            "parse_mode": "HTML"
+        }
+        try:
+            res = requests.post(url_photo, data=payload, timeout=10)
+            if res.status_code == 200 and res.json().get("ok"):
+                return True
+        except Exception:
+            pass
+
+    url_text = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": caption,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": False
+    }
+    try:
+        res = requests.post(url_text, data=payload, timeout=10)
+        return res.status_code == 200 and res.json().get("ok")
+    except Exception as e:
+        print(f"[!] Text send error: {e}")
+        return False
+
+
+# ================= DEEP CHANNEL SCRAPER WITH PAGINATION =================
+def scan_channel_deals(channel_username, deep=False):
+    """
+    Scrapes channel deals. If deep=True, paginates backwards to fetch
+    older/hidden price drops from previous pages as well.
+    """
+    deals = []
+    urls = [f"https://t.me/s/{channel_username}"]
+
+    try:
+        resp = requests.get(urls[0], headers=HEADERS, timeout=6)
+        if resp.status_code != 200:
+            return deals
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        wraps = soup.find_all("div", class_="tgme_widget_message_wrap")
+
+        # If deep search enabled and channel has posts, paginate 1 page earlier
+        if deep and wraps:
+            first_msg = wraps[0].find("div", class_="tgme_widget_message")
+            if first_msg and "data-post" in first_msg.attrs:
+                first_post_id = first_msg["data-post"].split("/")[-1]
+                p2_url = f"https://t.me/s/{channel_username}?before={first_post_id}"
+                try:
+                    resp2 = requests.get(p2_url, headers=HEADERS, timeout=5)
+                    if resp2.status_code == 200:
+                        soup2 = BeautifulSoup(resp2.text, "html.parser")
+                        wraps = soup2.find_all("div", class_="tgme_widget_message_wrap") + wraps
+                except Exception:
+                    pass
+
+        for wrap in wraps:
+            msg_div = wrap.find("div", class_="tgme_widget_message")
+            if not msg_div or "data-post" not in msg_div.attrs:
+                continue
+            post_id = msg_div["data-post"]
+
+            text_div = wrap.find("div", class_="tgme_widget_message_text")
+            if not text_div:
+                continue
+
+            raw_text = text_div.text.strip()
+
+            product_links = []
+            for a in text_div.find_all("a", href=True):
+                href = a["href"]
+                if "t.me/" in href.lower():
+                    continue
+                if any(domain in href.lower() for domain in [
+                    "amazon", "amzn", "flipkart", "fkrt", "bit.ly", "cutt.ly", "cutlly", "link.", "tinyurl"
+                ]):
+                    product_links.append(href)
+
+            if not product_links:
+                continue
+
+            img_url = None
+            photo_wrap = wrap.find("a", class_="tgme_widget_message_photo_wrap")
+            if photo_wrap and "style" in photo_wrap.attrs:
+                m = re.search(r"background-image:url\('([^']+)'\)", photo_wrap["style"])
+                if m:
+                    img_url = m.group(1)
+
+            current_price, original_price = extract_prices(raw_text)
+            short_name = clean_product_name(raw_text)
+
+            deals.append({
+                "post_id": post_id,
+                "raw_text": raw_text,
+                "product_name": short_name,
+                "current_price": current_price,
+                "original_price": original_price,
+                "raw_link": product_links[0],
+                "image_url": img_url
+            })
+
+    except Exception:
+        pass
+
+    return deals
+
+
+# ================= MAIN BOT ENGINE =================
+def run_deal_engine(once=False, limit=None, deep=True):
+    acquire_single_instance_lock()
+    init_db()
+
+    print("=" * 70)
+    print("⚡ DEEP-SEARCH & BRAND-FOCUSED 24/7 LOOT BOT ACTIVE")
+    print(f"📌 Amazon Tag:    {AMAZON_AFFILIATE_TAG}")
+    print(f"📌 Target Chat:   {TELEGRAM_CHAT_ID}")
+    print(f"📌 Channels:      {len(MONITORED_SOURCES)} sources (including Top Fashion & Shoes)")
+    print(f"📌 Deep Search:   {'ENABLED (Multi-page history scan)' if deep else 'Disabled'}")
+    print(f"📌 Brand Filter:  Strict Reputable Brands for Clothing & Shoes")
+    print("=" * 70)
+
+    posted_count = 0
+    seen_in_batch = set()
+    round_index = 0
+
+    while True:
+        round_index += 1
+        # Deep paginate on round 1 and every 10th round
+        is_deep_round = deep and (round_index == 1 or round_index % 10 == 0)
+
+        print(f"\n🔍 [{time.strftime('%X')}] Scanning all {len(MONITORED_SOURCES)} channels (Deep: {is_deep_round})...")
+
+        # 1. Parallel channel fetch
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            channel_results = list(executor.map(lambda ch: scan_channel_deals(ch, deep=is_deep_round), MONITORED_SOURCES))
+
+        all_deals = [d for sublist in channel_results for d in sublist]
+        deals_in_round = 0
+
+        # 2. Process Deals
+        for d in all_deals:
+            post_dedup = f"POST_{d['post_id']}"
+
+            if post_dedup in seen_in_batch or is_already_posted(post_dedup):
+                continue
+            seen_in_batch.add(post_dedup)
+
+            if d["product_name"] and d["product_name"].lower() in seen_in_batch:
+                continue
+
+            raw_link = d["raw_link"]
+            aff_link, item_id, store_type = convert_to_affiliate(raw_link)
+
+            if store_type == "other":
+                mark_as_posted(post_dedup, "Ignored_NonStore", raw_link, aff_link)
+                continue
+
+            if item_id:
+                id_key = f"{store_type.upper()}_{item_id}"
+                if id_key in seen_in_batch or is_already_posted(id_key):
+                    mark_as_posted(post_dedup, "Ignored_DuplicateID", raw_link, aff_link)
+                    continue
+                seen_in_batch.add(id_key)
+
+            product_name = d["product_name"]
+            current_price = d["current_price"]
+            original_price = d["original_price"]
+            img_url = d["image_url"]
+
+            if store_type == "amazon" and item_id:
+                product_name, current_price, original_price, img_url = enrich_amazon_deal(
+                    asin=item_id,
+                    title=product_name,
+                    current_price=current_price,
+                    mrp=original_price,
+                    img_url=img_url
+                )
+
+            # Quality Check 1: Skip unbranded / small-brand clothing & footwear
+            if is_small_brand_apparel(d["raw_text"], product_name):
+                mark_as_posted(post_dedup, "Ignored_SmallBrandApparel", raw_link, aff_link)
+                continue
+
+            # Detect brand for highlighting
+            detected_brand = detect_reputable_brand(d["raw_text"], product_name)
+
+            # Quality Check 2: Valid 2-3 word product title
+            if not product_name or len(product_name.strip()) < 3:
+                mark_as_posted(post_dedup, "Ignored_ShortTitle", raw_link, aff_link)
+                continue
+
+            clean_title = product_name.strip().lower()
+            if clean_title in seen_in_batch or is_already_posted(post_dedup, title=clean_title):
+                mark_as_posted(post_dedup, "Ignored_DuplicateTitle", raw_link, aff_link)
+                continue
+            seen_in_batch.add(clean_title)
+
+            status = get_deal_status(d["raw_text"], current_price, original_price)
+
+            # Exact Flipkart Price Comparison (only if same product, quantity & size found)
+            flipkart_price = None
+            if store_type == "amazon":
+                flipkart_price = find_exact_flipkart_price(
+                    brand=detected_brand,
+                    product_title=product_name,
+                    full_text=f"{d['raw_text']} {product_name}"
+                )
+
+            print(f"\n⚡ NEW UNIQUE DEEP DEAL:")
+            print(f"   📦 Product:        {product_name}")
+            if detected_brand:
+                print(f"   🏷️ Brand:          {detected_brand}")
+            print(f"   💰 Current Price:   {current_price or 'Discounted'}")
+            print(f"   ❌ Original Price:  {original_price or 'MRP'}")
+            if flipkart_price:
+                print(f"   📊 Flipkart Price:  {flipkart_price}")
+            print(f"   ⚡ Status:          {status}")
+            print(f"   🛒 Link:            {aff_link}")
+
+            sent = send_deal_to_telegram(
+                product_name=product_name,
+                current_price=current_price,
+                original_price=original_price,
+                status=status,
+                link=aff_link,
+                brand=detected_brand,
+                flipkart_price=flipkart_price,
+                image_url=img_url
+            )
+
+            if sent:
+                print("   ✅ Sent ONE clean deal to Telegram!")
+                deals_in_round += 1
+                posted_count += 1
+            else:
+                print("   ❌ Telegram delivery failed.")
+
+            mark_as_posted(post_dedup, product_name, raw_link, aff_link)
+            if item_id:
+                mark_as_posted(f"{store_type.upper()}_{item_id}", product_name, raw_link, aff_link)
+
+            time.sleep(1)
+
+            if limit and posted_count >= limit:
+                print(f"\n🎯 Reached limit of {limit}. Stopping.")
+                return
+
+        if deals_in_round == 0:
+            print(f"💤 All deals up-to-date. Re-checking channels in {CHECK_INTERVAL_SECONDS}s...")
+
+        if once:
+            break
+
+        time.sleep(CHECK_INTERVAL_SECONDS)
+
+
+if __name__ == "__main__":
+    is_test = "--test" in sys.argv
+    limit_arg = None
+    for arg in sys.argv:
+        if arg.startswith("--limit="):
+            limit_arg = int(arg.split("=")[1])
+
+    run_deal_engine(once=is_test, limit=limit_arg, deep=True)
