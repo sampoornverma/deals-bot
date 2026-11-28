@@ -48,6 +48,7 @@ MONITORED_SOURCES = [
     "OfferLootApp",
     "apnaoffers",
     # Dedicated Brand Fashion & Footwear channels
+    "LootAlerts",
     "shoes_loot_deals",
     "clothing_loot_deals",
     "myntra_deals_offers",
@@ -657,7 +658,7 @@ def scan_channel_deals(channel_username, deep=False):
                 if "t.me/" in href.lower():
                     continue
                 if any(domain in href.lower() for domain in [
-                    "amazon", "amzn", "flipkart", "fkrt", "bit.ly", "cutt.ly", "cutlly", "link.", "tinyurl"
+                    "amazon", "amzn", "flipkart", "fkrt", "bit.ly", "cutt.ly", "cutlly", "link.", "tinyurl", "ajiio", "myntr"
                 ]):
                     product_links.append(href)
 
