@@ -5,12 +5,13 @@ services:
     buildCommand: pip install -r requirements.txt
     startCommand: python server.py
     plan: free
+    region: singapore
     envVars:
       - key: TELEGRAM_BOT_TOKEN
-        sync: false
+        value: "9265988919:AAH6l0J4bAGb_2pW0BCdYGrkOQH_m2V1z8I"
       - key: TELEGRAM_CHAT_ID
-        sync: false
+        value: "-1005945480563"
       - key: AMAZON_AFFILIATE_TAG
-        sync: false
+        value: "ultimatede0f0-21"
       - key: CHECK_INTERVAL_SECONDS
         value: "5"
