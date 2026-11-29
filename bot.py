@@ -192,7 +192,7 @@ def acquire_single_instance_lock():
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except (IOError, BlockingIOError):
         print("[!] Another instance of deals_bot is already running. Exiting.")
-        sys.exit(0)
+        sys.exit(42)
 
 
 # ================= DATABASE SETUP & ANTI-DUPLICATION =================
@@ -226,17 +226,31 @@ def is_already_posted(deal_id, title=None):
             conn.close()
             return True
 
-        # 2. Duplicate Title check (last 12 hours)
-        if title and len(title.strip()) >= 4:
+        # 2. Duplicate Title & Keyword Overlap check (last 12 hours)
+        if title and len(title.strip()) >= 3:
             clean = title.strip().lower()
             cursor.execute("""
-                SELECT 1 FROM posted_deals 
-                WHERE LOWER(title) = ? 
-                AND created_at >= datetime('now', '-12 hours')
-            """, (clean,))
-            if cursor.fetchone() is not None:
-                conn.close()
-                return True
+                SELECT title FROM posted_deals 
+                WHERE created_at >= datetime('now', '-12 hours')
+                AND id NOT LIKE 'POST_%'
+            """)
+            recent_titles = cursor.fetchall()
+            clean_words = set(re.findall(r'\b\w{3,}\b', clean))
+            for (rt,) in recent_titles:
+                if not rt or rt.startswith("Ignored_"):
+                    continue
+                rt_clean = rt.strip().lower()
+                if rt_clean == clean:
+                    conn.close()
+                    return True
+                rt_words = set(re.findall(r'\b\w{3,}\b', rt_clean))
+                # If 70%+ of words match, block as duplicate
+                if clean_words and rt_words:
+                    intersection = clean_words.intersection(rt_words)
+                    overlap = len(intersection) / max(len(clean_words), len(rt_words))
+                    if overlap >= 0.70:
+                        conn.close()
+                        return True
 
         conn.close()
     except Exception as e:
@@ -812,6 +826,11 @@ def run_deal_engine(once=False, limit=None, deep=True):
                 print(f"   ⚡ Status:          {status}")
                 print(f"   🛒 Link:            {aff_link}")
 
+                # 1. ATOMIC LOCK: Pre-record in database before sending to prevent ANY race condition
+                mark_as_posted(post_dedup, product_name, raw_link, aff_link)
+                if item_id:
+                    mark_as_posted(f"{store_type.upper()}_{item_id}", product_name, raw_link, aff_link)
+
                 sent = send_deal_to_telegram(
                     product_name=product_name,
                     current_price=current_price,
@@ -829,10 +848,6 @@ def run_deal_engine(once=False, limit=None, deep=True):
                     posted_count += 1
                 else:
                     print("   ❌ Telegram delivery failed.")
-
-                mark_as_posted(post_dedup, product_name, raw_link, aff_link)
-                if item_id:
-                    mark_as_posted(f"{store_type.upper()}_{item_id}", product_name, raw_link, aff_link)
 
                 time.sleep(1)
 
