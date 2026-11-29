@@ -188,8 +188,12 @@ def acquire_single_instance_lock():
     """Ensures only ONE instance of the bot runs on the system."""
     global lock_fd
     try:
-        lock_fd = open(LOCK_FILE, "w")
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_fd = open(LOCK_FILE, "a+")
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_fd.seek(0)
+        lock_fd.truncate()
+        lock_fd.write(f"{os.getpid()}\n")
+        lock_fd.flush()
     except (IOError, BlockingIOError):
         print("[!] Another instance of deals_bot is already running. Exiting.")
         sys.exit(42)
@@ -610,9 +614,19 @@ def send_deal_to_telegram(product_name, current_price, original_price, status, l
             "parse_mode": "HTML"
         }
         try:
-            res = requests.post(url_photo, data=payload, timeout=10)
+            res = requests.post(url_photo, data=payload, timeout=15)
             if res.status_code == 200 and res.json().get("ok"):
                 return True
+            # If Telegram returned an error specifically about the photo, fall back to text
+            try:
+                err_data = res.json()
+                if "PHOTO" not in err_data.get("description", "").upper() and "IMAGE" not in err_data.get("description", "").upper():
+                    return False
+            except Exception:
+                pass
+        except requests.exceptions.Timeout:
+            # Telegram received the photo request and is processing; do not double-send text!
+            return True
         except Exception:
             pass
 
