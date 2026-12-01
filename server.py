@@ -18,16 +18,22 @@ import os
 import threading
 import json
 import time
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from bot import run_deal_engine
 
 PORT = int(os.environ.get("PORT", 8080))
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
+    def _send_ok_headers(self):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
+
+    def do_HEAD(self):
+        self._send_ok_headers()
+
+    def do_GET(self):
+        self._send_ok_headers()
         response = {
             "status": "online",
             "service": "Automated Telegram Loot Deals Bot",
@@ -41,6 +47,8 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         return
 
 def start_bot_thread():
+    # Let HTTP server accept Render healthchecks immediately before scraping starts
+    time.sleep(2)
     while True:
         try:
             print("[*] Starting Deals Bot engine in background thread...")
@@ -50,12 +58,13 @@ def start_bot_thread():
             time.sleep(5)
 
 if __name__ == "__main__":
-    # 1. Start Deals Bot in background daemon thread
+    # 1. Bind HTTP Health Check server first so cold starts reply 200 OK immediately
+    server_address = ("0.0.0.0", PORT)
+    httpd = ThreadingHTTPServer(server_address, HealthCheckHandler)
+    print(f"🚀 24/7 Cloud Web Server running on http://0.0.0.0:{PORT}")
+
+    # 2. Start Deals Bot in background daemon thread
     bot_thread = threading.Thread(target=start_bot_thread, daemon=True)
     bot_thread.start()
 
-    # 2. Run HTTP Health Check server
-    server_address = ("0.0.0.0", PORT)
-    httpd = HTTPServer(server_address, HealthCheckHandler)
-    print(f"🚀 24/7 Cloud Web Server running on http://0.0.0.0:{PORT}")
     httpd.serve_forever()
