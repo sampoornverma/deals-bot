@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+from whatsapp_notifier import format_deal_whatsapp_text, send_whatsapp_async
 
 # Base Directory & Configuration
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -54,7 +55,13 @@ MONITORED_SOURCES = [
     "myntra_deals_offers",
     "ajio_loot_deals",
     "loot_alerts",
-    "amazon_flipkart_deals_loot"
+    "amazon_flipkart_deals_loot",
+    # Extra high-frequency glitch & hot-deal channels
+    "trickxpert",
+    "SasteDealsOfficial",
+    "desidime",
+    "LootDealsOfficial",
+    "dealsmagnet"
 ]
 
 DB_PATH = os.path.join(BASE_DIR, "deals_history.db")
@@ -727,6 +734,157 @@ def scan_channel_deals(channel_username, deep=False):
     return deals
 
 
+# ================= DIRECT MARKETPLACE STEAL SCRAPER (AMAZON & FLIPKART) =================
+DIRECT_JUNK_TERMS = (
+    "test asin", "exchange partner", "sizing kit", "back cover", "back case",
+    "case cover", "tempered glass", "screen protector", "lens protector",
+    "vinyl skin", "decal", "sticker", "screen guard"
+)
+
+DIRECT_AMAZON_CATEGORIES = [
+    ("Electronics", "electronics"),
+    ("Home & Kitchen", "kitchen"),
+    ("Office & Stationery", "office-products"),
+    ("Sports & Fitness", "sporting"),
+    ("Automotive", "automotive"),
+    ("Home Improvement", "home-improvement"),
+]
+
+DIRECT_FLIPKART_QUERIES = [
+    "https://www.flipkart.com/search?q=desk+organizer+led+light+container+bottle&p%5B%5D=facets.price_range.from%3D20&p%5B%5D=facets.price_range.to%3D150&p%5B%5D=facets.discount_range_v1%255B%255D%3D80%2525%2Bor%2Bmore&p%5B%5D=facets.availability%255B%255D%3DExclude%2BOut%2Bof%2BStock&sort=popularity",
+    "https://www.flipkart.com/search?q=hand+grip+resistance+band+usb+cable&p%5B%5D=facets.price_range.from%3D20&p%5B%5D=facets.price_range.to%3D150&p%5B%5D=facets.discount_range_v1%255B%255D%3D80%2525%2Bor%2Bmore&p%5B%5D=facets.availability%255B%255D%3DExclude%2BOut%2Bof%2BStock&sort=popularity",
+]
+
+
+def _scan_amazon_category_steals(category_tuple):
+    label, node = category_tuple
+    found = []
+    url = f"https://www.amazon.in/s?i={node}&rh=p_36%3A1000-15000%2Cp_n_pct-off-with-tax%3A2665402031&s=exact-aware-popularity-rank"
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=7)
+        if r.status_code != 200:
+            return found
+        soup = BeautifulSoup(r.text, "html.parser")
+        for card in soup.select("[data-asin]"):
+            asin = card.get("data-asin", "").strip()
+            if len(asin) != 10:
+                continue
+            h2 = card.select_one("h2")
+            full_title = " ".join(h2.get_text(" ", strip=True).split()) if h2 else ""
+            if not full_title or any(bad in full_title.lower() for bad in DIRECT_JUNK_TERMS):
+                continue
+
+            p_el = card.select_one(".a-price:not([data-a-strike]) .a-offscreen")
+            m_el = card.select_one('[data-a-strike="true"] .a-offscreen')
+            if not p_el or not m_el:
+                continue
+
+            try:
+                cp = float(re.sub(r"[^\d.]", "", p_el.get_text(strip=True)))
+                mp = float(re.sub(r"[^\d.]", "", m_el.get_text(strip=True)))
+            except Exception:
+                continue
+
+            if not (15 <= cp <= 150 and mp >= 299 and mp > cp):
+                continue
+
+            pct = int(round(((mp - cp) / mp) * 100))
+            if pct < 78:
+                continue
+
+            img_el = card.select_one("img.s-image")
+            img_url = img_el.get("src") if img_el else None
+            short_name = clean_product_name(full_title) or full_title[:40]
+            curr_str = f"₹{int(cp)}" if cp == int(cp) else f"₹{cp:.2f}"
+            mrp_str = f"₹{int(mp):,}"
+            found.append({
+                "post_id": f"DIRECT_AMZ_{asin}",
+                "raw_text": f"{full_title} {pct}% off @ {curr_str} MRP {mrp_str} [{label}]",
+                "product_name": short_name,
+                "current_price": curr_str,
+                "original_price": mrp_str,
+                "raw_link": f"https://www.amazon.in/dp/{asin}",
+                "image_url": img_url,
+                "dedup_id": f"AMAZON_{asin}",
+                "pct": pct,
+            })
+    except Exception:
+        pass
+    return found
+
+
+def _scan_flipkart_steals(search_url):
+    found = []
+    try:
+        r = requests.get(search_url, headers=HEADERS, timeout=7)
+        if r.status_code != 200:
+            return found
+        soup = BeautifulSoup(r.text, "html.parser")
+        for card in soup.select("div[data-id]")[:10]:
+            pid = card.get("data-id", "").strip()
+            a_el = card.find("a", href=True)
+            if not pid or not a_el:
+                continue
+            card_text = " ".join(card.get_text(" ", strip=True).split())
+            if any(bad in card_text.lower() for bad in DIRECT_JUNK_TERMS):
+                continue
+
+            prices = re.findall(r"₹\s*([\d,]+)", card_text)
+            pct_m = re.search(r"(\d{2})%\s*off", card_text, re.IGNORECASE)
+            if len(prices) < 2 or not pct_m:
+                continue
+
+            cp = float(prices[0].replace(",", ""))
+            mp = float(prices[1].replace(",", ""))
+            pct = int(pct_m.group(1))
+            if not (20 <= cp <= 150 and mp >= 299 and pct >= 80):
+                continue
+
+            clean_href = a_el["href"].split("?")[0]
+            slug_title = clean_href.strip("/").split("/")[0].replace("-", " ").title()
+            img_el = card.find("img")
+            img_url = img_el.get("src") if img_el else None
+            found.append({
+                "post_id": f"DIRECT_FK_{pid}",
+                "raw_text": f"{slug_title} {pct}% off @ ₹{int(cp)} MRP ₹{int(mp):,}",
+                "product_name": clean_product_name(slug_title) or slug_title[:40],
+                "current_price": f"₹{int(cp)}",
+                "original_price": f"₹{int(mp):,}",
+                "raw_link": f"https://www.flipkart.com{clean_href}?pid={pid}",
+                "image_url": img_url,
+                "dedup_id": f"FLIPKART_{pid}",
+                "pct": pct,
+            })
+    except Exception:
+        pass
+    return found
+
+
+def scan_direct_marketplace_steals(max_items=6):
+    """Scans Amazon & Flipkart directly for unposted 78%+ off steals (₹15-₹150)."""
+    candidates = []
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        for res in executor.map(_scan_amazon_category_steals, DIRECT_AMAZON_CATEGORIES):
+            candidates.extend(res)
+        for res in executor.map(_scan_flipkart_steals, DIRECT_FLIPKART_QUERIES):
+            candidates.extend(res)
+
+    # Sort highest discount first and pick only unseen items
+    candidates.sort(key=lambda x: -x.get("pct", 0))
+    selected = []
+    seen_ids = set()
+    for item in candidates:
+        did = item["dedup_id"]
+        if did in seen_ids or is_already_posted(did) or is_already_posted(f"POST_{item['post_id']}"):
+            continue
+        seen_ids.add(did)
+        selected.append(item)
+        if len(selected) >= max_items:
+            break
+
+    return selected
+
+
 # ================= MAIN BOT ENGINE =================
 def run_deal_engine(once=False, limit=None, deep=True):
     acquire_single_instance_lock()
@@ -737,6 +895,7 @@ def run_deal_engine(once=False, limit=None, deep=True):
     print(f"📌 Amazon Tag:    {AMAZON_AFFILIATE_TAG}")
     print(f"📌 Target Chat:   {TELEGRAM_CHAT_ID}")
     print(f"📌 Channels:      {len(MONITORED_SOURCES)} sources (including Top Fashion & Shoes)")
+    print(f"📌 Direct Hunt:   ENABLED (Amazon & Flipkart 78%+ Off Steals)")
     print(f"📌 Deep Search:   {'ENABLED (Multi-page history scan)' if deep else 'Disabled'}")
     print(f"📌 Brand Filter:  Strict Reputable Brands for Clothing & Shoes")
     print("=" * 70)
@@ -744,10 +903,15 @@ def run_deal_engine(once=False, limit=None, deep=True):
     posted_count = 0
     seen_in_batch = set()
     round_index = 0
+    last_direct_scan = 0
+    DIRECT_SCAN_INTERVAL = 600  # Direct Amazon/Flipkart steal sweep every 10 minutes
 
     while True:
         try:
             round_index += 1
+            if len(seen_in_batch) > 5000:
+                seen_in_batch.clear()
+
             # Deep paginate on round 1 and every 10th round
             is_deep_round = deep and (round_index == 1 or round_index % 10 == 0)
 
@@ -758,6 +922,16 @@ def run_deal_engine(once=False, limit=None, deep=True):
                 channel_results = list(executor.map(lambda ch: scan_channel_deals(ch, deep=is_deep_round), MONITORED_SOURCES))
 
             all_deals = [d for sublist in channel_results for d in sublist]
+
+            # 1b. Periodic direct Amazon & Flipkart high-discount steal hunt
+            if time.time() - last_direct_scan >= DIRECT_SCAN_INTERVAL:
+                last_direct_scan = time.time()
+                print(f"🕵️ [{time.strftime('%X')}] Hunting direct Amazon & Flipkart 78%+ off steals...")
+                direct_steals = scan_direct_marketplace_steals(max_items=6)
+                if direct_steals:
+                    print(f"   🎯 Found {len(direct_steals)} fresh direct steals!")
+                    all_deals.extend(direct_steals)
+
             deals_in_round = 0
 
             # 2. Process Deals
@@ -844,6 +1018,19 @@ def run_deal_engine(once=False, limit=None, deep=True):
                 mark_as_posted(post_dedup, product_name, raw_link, aff_link)
                 if item_id:
                     mark_as_posted(f"{store_type.upper()}_{item_id}", product_name, raw_link, aff_link)
+
+                # Instant non-blocking WhatsApp alert for 🚨 price-mismatch / crazy loot deals
+                if "🚨" in status:
+                    wa_text = format_deal_whatsapp_text(
+                        product_name=product_name,
+                        current_price=current_price,
+                        original_price=original_price,
+                        status=status,
+                        link=aff_link,
+                        brand=detected_brand,
+                        flipkart_price=flipkart_price,
+                    )
+                    send_whatsapp_async(wa_text)
 
                 sent = send_deal_to_telegram(
                     product_name=product_name,
