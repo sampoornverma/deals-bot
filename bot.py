@@ -20,6 +20,7 @@ import fcntl
 import sqlite3
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
@@ -37,9 +38,8 @@ USE_EARNKARO = os.getenv("USE_EARNKARO", "false").lower() == "true"
 EARNKARO_PREFIX = os.getenv("EARNKARO_PREFIX", "https://topdeal.app.link/?url=").strip()
 CHECK_INTERVAL_SECONDS = int(os.getenv("CHECK_INTERVAL_SECONDS", "5"))
 
-# Monitored channels including top brand fashion & footwear networks
+# Monitored channels (verified active 2026 sources only)
 MONITORED_SOURCES = [
-    # Top verified deal channels
     "TodayPriceDrop",
     "idoffers",
     "deals_junction",
@@ -48,20 +48,12 @@ MONITORED_SOURCES = [
     "GrabOnIndiaOfficial",
     "OfferLootApp",
     "apnaoffers",
-    # Dedicated Brand Fashion & Footwear channels
     "LootAlerts",
     "shoes_loot_deals",
     "clothing_loot_deals",
-    "myntra_deals_offers",
-    "ajio_loot_deals",
     "loot_alerts",
-    "amazon_flipkart_deals_loot",
-    # Extra high-frequency glitch & hot-deal channels
-    "trickxpert",
-    "SasteDealsOfficial",
     "desidime",
-    "LootDealsOfficial",
-    "dealsmagnet"
+    "dealsmagnet",
 ]
 
 DB_PATH = os.path.join(BASE_DIR, "deals_history.db")
@@ -440,10 +432,17 @@ def extract_flipkart_pid(url):
 
 def enrich_amazon_deal(asin, title=None, current_price=None, mrp=None, img_url=None):
     url = f"https://www.amazon.in/dp/{asin}"
+    is_available = True
     try:
         r = requests.get(url, headers=HEADERS, timeout=5)
         if r.status_code == 200:
             soup = BeautifulSoup(r.text, "html.parser")
+            avail_el = soup.find("div", id="availability")
+            if avail_el:
+                avail_txt = avail_el.get_text(" ", strip=True).lower()
+                if "unavailable" in avail_txt or "out of stock" in avail_txt:
+                    is_available = False
+
             if not title or len(title) < 4:
                 t_el = soup.find("span", id="productTitle")
                 if t_el:
@@ -458,11 +457,18 @@ def enrich_amazon_deal(asin, title=None, current_price=None, mrp=None, img_url=N
                             title = clean
 
             if not mrp:
-                mrp_m = re.search(r'M\.R\.P\.?[:\s]*₹?\s*([\d,]+)', r.text, re.IGNORECASE)
-                if mrp_m:
-                    mrp = f"₹{mrp_m.group(1)}"
+                mrp_el = soup.select_one('#corePriceDisplay_desktop_feature_div [data-a-strike="true"] .a-offscreen')
+                if mrp_el:
+                    mrp = mrp_el.get_text(strip=True)
+                else:
+                    mrp_m = re.search(r'M\.R\.P\.?[:\s]*₹?\s*([\d,]+)', r.text, re.IGNORECASE)
+                    if mrp_m:
+                        mrp = f"₹{mrp_m.group(1)}"
 
-            if not current_price:
+            live_cp_el = soup.select_one('#corePriceDisplay_desktop_feature_div .a-price:not([data-a-strike]) .a-offscreen')
+            if live_cp_el:
+                current_price = live_cp_el.get_text(strip=True)
+            elif not current_price:
                 cp_m = re.search(r'priceToPay.*?class="a-price-whole">([\d,]+)', r.text)
                 if cp_m:
                     current_price = f"₹{cp_m.group(1)}"
@@ -474,7 +480,7 @@ def enrich_amazon_deal(asin, title=None, current_price=None, mrp=None, img_url=N
     except Exception:
         pass
 
-    return title, current_price, mrp, img_url
+    return title, current_price, mrp, img_url, is_available
 
 
 def convert_to_affiliate(raw_url):
@@ -683,11 +689,23 @@ def scan_channel_deals(channel_username, deep=False):
                 except Exception:
                     pass
 
+        now_utc = datetime.now(timezone.utc)
         for wrap in wraps:
             msg_div = wrap.find("div", class_="tgme_widget_message")
             if not msg_div or "data-post" not in msg_div.attrs:
                 continue
             post_id = msg_div["data-post"]
+
+            # Enforce strict freshness: skip any post older than 12 hours
+            time_el = wrap.find("time")
+            if not time_el or not time_el.get("datetime"):
+                continue
+            try:
+                post_dt = datetime.fromisoformat(time_el["datetime"].replace("Z", "+00:00"))
+                if (now_utc - post_dt).total_seconds() > 12 * 3600:
+                    continue
+            except Exception:
+                continue
 
             text_div = wrap.find("div", class_="tgme_widget_message_text")
             if not text_div:
@@ -742,24 +760,43 @@ DIRECT_JUNK_TERMS = (
 )
 
 DIRECT_AMAZON_CATEGORIES = [
-    ("Electronics", "electronics"),
-    ("Home & Kitchen", "kitchen"),
-    ("Office & Stationery", "office-products"),
-    ("Sports & Fitness", "sporting"),
-    ("Automotive", "automotive"),
-    ("Home Improvement", "home-improvement"),
+    ("Electronics", "https://www.amazon.in/s?i=electronics&rh=p_36%3A1000-15000%2Cp_n_pct-off-with-tax%3A2665402031&s=exact-aware-popularity-rank"),
+    ("Home & Kitchen", "https://www.amazon.in/s?i=kitchen&rh=p_36%3A1000-15000%2Cp_n_pct-off-with-tax%3A2665402031&s=exact-aware-popularity-rank"),
+    ("Office & Stationery", "https://www.amazon.in/s?i=office-products&rh=p_36%3A1000-15000%2Cp_n_pct-off-with-tax%3A2665402031&s=exact-aware-popularity-rank"),
+    ("Branded Electrical & Home", "https://www.amazon.in/s?k=milton+cello+havells+philips+panasonic+wipro+bajaj&rh=p_36%3A1000-50000%2Cp_n_pct-off-with-tax%3A2665402031&s=exact-aware-popularity-rank"),
+    ("Branded Tech & Audio", "https://www.amazon.in/s?k=samsung+boat+portronics+zebronics+fastrack+sandisk&rh=p_36%3A1000-70000%2Cp_n_pct-off-with-tax%3A2665402031&s=exact-aware-popularity-rank"),
 ]
 
 DIRECT_FLIPKART_QUERIES = [
-    "https://www.flipkart.com/search?q=desk+organizer+led+light+container+bottle&p%5B%5D=facets.price_range.from%3D20&p%5B%5D=facets.price_range.to%3D150&p%5B%5D=facets.discount_range_v1%255B%255D%3D80%2525%2Bor%2Bmore&p%5B%5D=facets.availability%255B%255D%3DExclude%2BOut%2Bof%2BStock&sort=popularity",
-    "https://www.flipkart.com/search?q=hand+grip+resistance+band+usb+cable&p%5B%5D=facets.price_range.from%3D20&p%5B%5D=facets.price_range.to%3D150&p%5B%5D=facets.discount_range_v1%255B%255D%3D80%2525%2Bor%2Bmore&p%5B%5D=facets.availability%255B%255D%3DExclude%2BOut%2Bof%2BStock&sort=popularity",
+    "https://www.flipkart.com/search?q=red+tape+sneakers+men&p%5B%5D=facets.brand%255B%255D%3DRed%2BTape&p%5B%5D=facets.discount_range_v1%255B%255D%3D80%2525%2Bor%2Bmore&p%5B%5D=facets.availability%255B%255D%3DExclude%2BOut%2Bof%2BStock&sort=popularity",
+    "https://www.flipkart.com/search?q=puma+sneakers+men&p%5B%5D=facets.brand%255B%255D%3DPUMA&p%5B%5D=facets.discount_range_v1%255B%255D%3D70%2525%2Bor%2Bmore&p%5B%5D=facets.availability%255B%255D%3DExclude%2BOut%2Bof%2BStock&sort=price_asc",
 ]
 
 
+DIRECT_TRUSTED_TERMS = (
+    "milton", "cello", "borosil", "havells", "philips", "panasonic", "wipro",
+    "crompton", "bajaj", "fastrack", "boat", "portronics", "zebronics",
+    "taparia", "nivia", "solimo", "amazon basics", "odonil", "dettol",
+    "axe", "nivea", "striff", "sounce", "lapster", "desidiya", "cerlink",
+    "safari", "skybags", "wildcraft", "american tourister", "gillette",
+    "oral-b", "boroplus", "himalaya", "eveready", "duracell", "sandisk",
+    "logitech", "hp ", "lenovo", "samsung", "lg ", "sony", "prestige", "pigeon"
+)
+
+
+def _has_quality_signal(title_lower, rating_val):
+    has_brand = (
+        any(b in title_lower for b in DIRECT_TRUSTED_TERMS)
+        or bool(detect_reputable_brand(title_lower, title_lower))
+    )
+    if not has_brand:
+        return False
+    return rating_val == 0.0 or rating_val >= 3.5
+
+
 def _scan_amazon_category_steals(category_tuple):
-    label, node = category_tuple
+    label, url = category_tuple
     found = []
-    url = f"https://www.amazon.in/s?i={node}&rh=p_36%3A1000-15000%2Cp_n_pct-off-with-tax%3A2665402031&s=exact-aware-popularity-rank"
     try:
         r = requests.get(url, headers=HEADERS, timeout=7)
         if r.status_code != 200:
@@ -774,6 +811,15 @@ def _scan_amazon_category_steals(category_tuple):
             if not full_title or any(bad in full_title.lower() for bad in DIRECT_JUNK_TERMS):
                 continue
 
+            rating_val = 0.0
+            rat_el = card.select_one(".a-icon-alt")
+            if rat_el:
+                rm = re.search(r"([\d.]+)\s+out of\s+5", rat_el.get_text(strip=True))
+                if rm:
+                    rating_val = float(rm.group(1))
+            if not _has_quality_signal(full_title.lower(), rating_val):
+                continue
+
             p_el = card.select_one(".a-price:not([data-a-strike]) .a-offscreen")
             m_el = card.select_one('[data-a-strike="true"] .a-offscreen')
             if not p_el or not m_el:
@@ -785,11 +831,11 @@ def _scan_amazon_category_steals(category_tuple):
             except Exception:
                 continue
 
-            if not (15 <= cp <= 150 and mp >= 299 and mp > cp):
+            if not (15 <= cp <= 700 and mp >= 250 and mp > cp):
                 continue
 
             pct = int(round(((mp - cp) / mp) * 100))
-            if pct < 78:
+            if pct < 75:
                 continue
 
             img_el = card.select_one("img.s-image")
@@ -837,11 +883,15 @@ def _scan_flipkart_steals(search_url):
             cp = float(prices[0].replace(",", ""))
             mp = float(prices[1].replace(",", ""))
             pct = int(pct_m.group(1))
-            if not (20 <= cp <= 150 and mp >= 299 and pct >= 80):
+            if not (20 <= cp <= 1500 and mp >= 299 and pct >= 70):
                 continue
 
             clean_href = a_el["href"].split("?")[0]
             slug_title = clean_href.strip("/").split("/")[0].replace("-", " ").title()
+            rat_m = re.search(r"\b([0-5](?:\.\d+)?)\s*\(\d", card_text)
+            rating_val = float(rat_m.group(1)) if rat_m else 0.0
+            if not _has_quality_signal(slug_title.lower(), rating_val):
+                continue
             img_el = card.find("img")
             img_url = img_el.get("src") if img_el else None
             found.append({
@@ -860,29 +910,36 @@ def _scan_flipkart_steals(search_url):
     return found
 
 
-def scan_direct_marketplace_steals(max_items=6):
-    """Scans Amazon & Flipkart directly for unposted 78%+ off steals (₹15-₹150)."""
-    candidates = []
-    with ThreadPoolExecutor(max_workers=6) as executor:
-        for res in executor.map(_scan_amazon_category_steals, DIRECT_AMAZON_CATEGORIES):
-            candidates.extend(res)
+_direct_amazon_idx = 0
+
+
+def scan_direct_marketplace_steals(max_items=5):
+    """Scans Amazon (1 rotating category) & Flipkart for diverse trusted-brand steals."""
+    global _direct_amazon_idx
+    cat = DIRECT_AMAZON_CATEGORIES[_direct_amazon_idx % len(DIRECT_AMAZON_CATEGORIES)]
+    _direct_amazon_idx += 1
+    amz_candidates = _scan_amazon_category_steals(cat)
+
+    fk_candidates = []
+    with ThreadPoolExecutor(max_workers=2) as executor:
         for res in executor.map(_scan_flipkart_steals, DIRECT_FLIPKART_QUERIES):
-            candidates.extend(res)
+            fk_candidates.extend(res)
 
-    # Sort highest discount first and pick only unseen items
-    candidates.sort(key=lambda x: -x.get("pct", 0))
-    selected = []
-    seen_ids = set()
-    for item in candidates:
-        did = item["dedup_id"]
-        if did in seen_ids or is_already_posted(did) or is_already_posted(f"POST_{item['post_id']}"):
-            continue
-        seen_ids.add(did)
-        selected.append(item)
-        if len(selected) >= max_items:
-            break
+    def _pick_unseen(items, cap):
+        picked = []
+        seen_ids = set()
+        for item in sorted(items, key=lambda x: -x.get("pct", 0)):
+            did = item["dedup_id"]
+            if did in seen_ids or is_already_posted(did) or is_already_posted(f"POST_{item['post_id']}"):
+                continue
+            seen_ids.add(did)
+            picked.append(item)
+            if len(picked) >= cap:
+                break
+        return picked
 
-    return selected
+    selected = _pick_unseen(amz_candidates, 3) + _pick_unseen(fk_candidates, 2)
+    return selected[:max_items]
 
 
 # ================= MAIN BOT ENGINE =================
@@ -948,30 +1005,36 @@ def run_deal_engine(once=False, limit=None, deep=True):
                 raw_link = d["raw_link"]
                 aff_link, item_id, store_type = convert_to_affiliate(raw_link)
 
-                if store_type == "other":
-                    mark_as_posted(post_dedup, "Ignored_NonStore", raw_link, aff_link)
+                # Reject non-store links and generic search/category spam (/s?k=, /pr?)
+                if store_type == "other" or not item_id:
+                    mark_as_posted(post_dedup, "Ignored_SearchOrNonProduct", raw_link, aff_link)
                     continue
 
-                if item_id:
-                    id_key = f"{store_type.upper()}_{item_id}"
-                    if id_key in seen_in_batch or is_already_posted(id_key):
-                        mark_as_posted(post_dedup, "Ignored_DuplicateID", raw_link, aff_link)
-                        continue
-                    seen_in_batch.add(id_key)
+                id_key = f"{store_type.upper()}_{item_id}"
+                if id_key in seen_in_batch or is_already_posted(id_key):
+                    mark_as_posted(post_dedup, "Ignored_DuplicateID", raw_link, aff_link)
+                    continue
+                seen_in_batch.add(id_key)
 
                 product_name = d["product_name"]
                 current_price = d["current_price"]
                 original_price = d["original_price"]
                 img_url = d["image_url"]
+                is_available = True
 
-                if store_type == "amazon" and item_id:
-                    product_name, current_price, original_price, img_url = enrich_amazon_deal(
+                if store_type == "amazon":
+                    product_name, current_price, original_price, img_url, is_available = enrich_amazon_deal(
                         asin=item_id,
                         title=product_name,
                         current_price=current_price,
                         mrp=original_price,
                         img_url=img_url
                     )
+
+                # Skip out-of-stock products or deals without a verified numeric price
+                if not is_available or not current_price or not re.search(r'\d', str(current_price)):
+                    mark_as_posted(post_dedup, "Ignored_OutOfStockOrNoPrice", raw_link, aff_link)
+                    continue
 
                 # Quality Check 1: Skip unbranded / small-brand clothing & footwear
                 if is_small_brand_apparel(d["raw_text"], product_name):
@@ -985,6 +1048,18 @@ def run_deal_engine(once=False, limit=None, deep=True):
                 if not product_name or len(product_name.strip()) < 3:
                     mark_as_posted(post_dedup, "Ignored_ShortTitle", raw_link, aff_link)
                     continue
+
+                # Quality Check 3: Reject weak discounts (<35%) unless explicit glitch/loot alert
+                try:
+                    cp_num = float(re.sub(r'[^\d.]', '', str(current_price)))
+                    if original_price and re.search(r'\d', str(original_price)):
+                        mp_num = float(re.sub(r'[^\d.]', '', str(original_price)))
+                        if mp_num > 0 and ((mp_num - cp_num) / mp_num) * 100 < 35:
+                            if not any(k in d["raw_text"].lower() for k in ("glitch", "mistake", "mismatch", "loot")):
+                                mark_as_posted(post_dedup, "Ignored_WeakDiscount", raw_link, aff_link)
+                                continue
+                except Exception:
+                    cp_num = None
 
                 clean_title = product_name.strip().lower()
                 if clean_title in seen_in_batch or is_already_posted(post_dedup, title=clean_title):
@@ -1002,6 +1077,15 @@ def run_deal_engine(once=False, limit=None, deep=True):
                         product_title=product_name,
                         full_text=f"{d['raw_text']} {product_name}"
                     )
+                    # If Flipkart is strictly cheaper than Amazon, skip posting overpriced Amazon link
+                    if flipkart_price and cp_num is not None:
+                        try:
+                            fk_num = float(re.sub(r'[^\d.]', '', flipkart_price))
+                            if fk_num < cp_num * 0.95:
+                                mark_as_posted(post_dedup, "Ignored_CheaperOnFlipkart", raw_link, aff_link)
+                                continue
+                        except Exception:
+                            pass
 
                 print(f"\n⚡ NEW UNIQUE DEEP DEAL:")
                 print(f"   📦 Product:        {product_name}")
