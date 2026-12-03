@@ -106,7 +106,6 @@ REPUTABLE_BRANDS_MAP = {
     'crocs': 'Crocs',
     'bata': 'Bata',
     'woodland': 'Woodland',
-    'red tape': 'Red Tape',
     'red chief': 'Red Chief',
     'sparx': 'Sparx',
     'campus': 'Campus',
@@ -286,12 +285,18 @@ def detect_reputable_brand(raw_text, product_name):
     return None
 
 
+BLOCKED_BRANDS = ("red tape", "redtape")
+
+
 def is_small_brand_apparel(raw_text, product_name):
     """
-    Blocks clothing and footwear from unknown/unbranded small sellers.
+    Blocks blocked brands and clothing/footwear from unknown/small sellers.
     Returns True to block, False to allow.
     """
     normalized = re.sub(r'[^a-z0-9\s]', ' ', f"{raw_text} {product_name}".lower())
+
+    if any(b in normalized for b in BLOCKED_BRANDS):
+        return True
 
     is_apparel = False
     for kw in CLOTHING_FOOTWEAR_KEYWORDS:
@@ -768,7 +773,7 @@ DIRECT_AMAZON_CATEGORIES = [
 ]
 
 DIRECT_FLIPKART_QUERIES = [
-    "https://www.flipkart.com/search?q=red+tape+sneakers+men&p%5B%5D=facets.brand%255B%255D%3DRed%2BTape&p%5B%5D=facets.discount_range_v1%255B%255D%3D80%2525%2Bor%2Bmore&p%5B%5D=facets.availability%255B%255D%3DExclude%2BOut%2Bof%2BStock&sort=popularity",
+    "https://www.flipkart.com/search?q=adidas+originals+sneakers+men&p%5B%5D=facets.brand%255B%255D%3DADIDAS&p%5B%5D=facets.brand%255B%255D%3DADIDAS%2BORIGINALS&p%5B%5D=facets.discount_range_v1%255B%255D%3D60%2525%2Bor%2Bmore&p%5B%5D=facets.availability%255B%255D%3DExclude%2BOut%2Bof%2BStock&sort=popularity",
     "https://www.flipkart.com/search?q=puma+sneakers+men&p%5B%5D=facets.brand%255B%255D%3DPUMA&p%5B%5D=facets.discount_range_v1%255B%255D%3D70%2525%2Bor%2Bmore&p%5B%5D=facets.availability%255B%255D%3DExclude%2BOut%2Bof%2BStock&sort=price_asc",
 ]
 
@@ -785,6 +790,8 @@ DIRECT_TRUSTED_TERMS = (
 
 
 def _has_quality_signal(title_lower, rating_val):
+    if any(b in title_lower for b in BLOCKED_BRANDS):
+        return False
     has_brand = (
         any(b in title_lower for b in DIRECT_TRUSTED_TERMS)
         or bool(detect_reputable_brand(title_lower, title_lower))
