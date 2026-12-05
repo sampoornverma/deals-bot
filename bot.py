@@ -15,6 +15,7 @@ Features:
 import os
 import re
 import sys
+import html as html_lib
 import time
 import fcntl
 import sqlite3
@@ -435,6 +436,21 @@ def extract_flipkart_pid(url):
     return None
 
 
+GENERIC_PREFIXES = (
+    "lowest", "best", "grab", "loot", "fast", "exclusive", "steal", "deal",
+    "then", "check", "buy", "more", "here", "now", "or", "men", "women"
+)
+
+
+def _clean_if_generic(title, candidate_title):
+    clean = clean_product_name(candidate_title)
+    if not clean:
+        return title
+    if not title or len(title) < 4 or title.lower().split()[0] in GENERIC_PREFIXES:
+        return clean
+    return title
+
+
 def enrich_amazon_deal(asin, title=None, current_price=None, mrp=None, img_url=None):
     url = f"https://www.amazon.in/dp/{asin}"
     is_available = True
@@ -448,40 +464,89 @@ def enrich_amazon_deal(asin, title=None, current_price=None, mrp=None, img_url=N
                 if "unavailable" in avail_txt or "out of stock" in avail_txt:
                     is_available = False
 
+            t_el = soup.find("span", id="productTitle")
+            if t_el:
+                title = _clean_if_generic(title, t_el.text.strip())
             if not title or len(title) < 4:
-                t_el = soup.find("span", id="productTitle")
-                if t_el:
-                    clean = clean_product_name(t_el.text.strip())
-                    if clean:
-                        title = clean
-                if not title:
-                    t_tag = soup.find("title")
-                    if t_tag:
-                        clean = clean_product_name(t_tag.text.strip())
-                        if clean:
-                            title = clean
+                t_tag = soup.find("title")
+                if t_tag:
+                    title = _clean_if_generic(title, t_tag.text.strip())
 
-            if not mrp:
-                mrp_el = soup.select_one('#corePriceDisplay_desktop_feature_div [data-a-strike="true"] .a-offscreen')
-                if mrp_el:
-                    mrp = mrp_el.get_text(strip=True)
-                else:
-                    mrp_m = re.search(r'M\.R\.P\.?[:\s]*₹?\s*([\d,]+)', r.text, re.IGNORECASE)
-                    if mrp_m:
-                        mrp = f"₹{mrp_m.group(1)}"
+            mrp_el = soup.select_one('#corePriceDisplay_desktop_feature_div [data-a-strike="true"] .a-offscreen')
+            if mrp_el and re.search(r'\d', mrp_el.get_text(strip=True)):
+                mrp = mrp_el.get_text(strip=True).replace(".00", "")
+            elif not mrp:
+                mrp_m = re.search(r'M\.R\.P\.?[:\s]*₹?\s*([\d,]+)', r.text, re.IGNORECASE)
+                if mrp_m:
+                    mrp = f"₹{mrp_m.group(1)}"
 
-            live_cp_el = soup.select_one('#corePriceDisplay_desktop_feature_div .a-price:not([data-a-strike]) .a-offscreen')
-            if live_cp_el:
-                current_price = live_cp_el.get_text(strip=True)
-            elif not current_price:
+            # Only overwrite current_price when a non-empty numeric price is actually extracted
+            live_price_selectors = [
+                '#corePriceDisplay_desktop_feature_div .priceToPay .a-offscreen',
+                '#corePriceDisplay_desktop_feature_div .apexPriceToPay .a-offscreen',
+                '#corePriceDisplay_desktop_feature_div .a-price:not([data-a-strike]) .a-offscreen',
+            ]
+            extracted_cp = None
+            for sel in live_price_selectors:
+                el = soup.select_one(sel)
+                if el:
+                    txt = el.get_text(strip=True)
+                    if re.search(r'\d', txt):
+                        extracted_cp = txt.replace(".00", "")
+                        break
+            if not extracted_cp:
                 cp_m = re.search(r'priceToPay.*?class="a-price-whole">([\d,]+)', r.text)
                 if cp_m:
-                    current_price = f"₹{cp_m.group(1)}"
+                    extracted_cp = f"₹{cp_m.group(1)}"
+            if extracted_cp:
+                current_price = extracted_cp
 
             if not img_url:
                 img_el = soup.find("img", id="landingImage")
                 if img_el:
                     img_url = img_el.get("src") or img_el.get("data-old-hires")
+    except Exception:
+        pass
+
+    return title, current_price, mrp, img_url, is_available
+
+
+def enrich_flipkart_deal(url, title=None, current_price=None, mrp=None, img_url=None):
+    """Fetches real MRP, live selling price, clean title, image, and stock from Flipkart."""
+    is_available = True
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=6)
+        if r.status_code == 200:
+            html_txt = r.text
+            soup = BeautifulSoup(html_txt, "html.parser")
+
+            if '"BUY_NOW"' not in html_txt and ("NOTIFY ME" in html_txt or "Sold Out" in html_txt or "Currently out of stock" in html_txt):
+                is_available = False
+
+            h1_el = soup.find("h1")
+            if h1_el:
+                title = _clean_if_generic(title, h1_el.get_text(" ", strip=True))
+            elif soup.title:
+                title = _clean_if_generic(title, soup.title.get_text(strip=True).split("Price in India")[0])
+
+            cp_m = re.search(r'"productActionButtonType":"BUY_NOW","text":"Buy at ₹([\d,]+)"', html_txt)
+            if not cp_m:
+                cp_m = re.search(r'"price":([\d]+),"productActionButtonType":"BUY_NOW"', html_txt)
+            if cp_m:
+                val = int(cp_m.group(1).replace(",", ""))
+                current_price = f"₹{val:,}"
+
+            mrp_m = re.search(r'"label_2":\{"value":\{"text":"₹([\d,]+)"\}\},"label_1":\{"value":\{"text":"MRP', html_txt)
+            if not mrp_m:
+                mrp_m = re.search(r'for Rs\.([\d,]+)', html_txt)
+            if mrp_m:
+                m_val = int(float(mrp_m.group(1).replace(",", "")))
+                mrp = f"₹{m_val:,}"
+
+            if not img_url:
+                og_img = soup.find("meta", property="og:image")
+                if og_img and og_img.get("content"):
+                    img_url = og_img["content"]
     except Exception:
         pass
 
@@ -516,6 +581,12 @@ def convert_to_affiliate(raw_url):
             new_query = urllib.parse.urlencode(query, doseq=True)
             return urllib.parse.urlunparse(parsed._replace(query=new_query)), pid, "flipkart"
         return full_url, pid, "flipkart"
+
+    elif "myntra.com" in full_url.lower():
+        return full_url, None, "myntra"
+
+    elif "ajio.com" in full_url.lower():
+        return full_url, None, "ajio"
 
     return full_url, None, "other"
 
@@ -599,27 +670,35 @@ def send_deal_to_telegram(product_name, current_price, original_price, status, l
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return False
 
-    orig_display = f"<s>{original_price}</s>" if original_price else "<s>Higher MRP</s>"
-    curr_display = current_price if current_price else "Special Price"
+    safe_name = html_lib.escape(str(product_name))
+    safe_curr = html_lib.escape(str(current_price or "Special Price"))
+    safe_status = html_lib.escape(str(status))
+    safe_link = html_lib.escape(str(link), quote=True)
 
     lines = [
-        f"📦 <b>{product_name}</b>"
+        f"📦 <b>{safe_name}</b>"
     ]
     if brand:
-        lines.append(f"🏷️ <b>Brand:</b> {brand}")
+        lines.append(f"🏷️ <b>Brand:</b> {html_lib.escape(str(brand))}")
 
     lines.extend([
         f"",
-        f"💰 <b>Current Price:</b> {curr_display}",
-        f"❌ <b>Original Price:</b> {orig_display}"
+        f"💰 <b>Current Price:</b> {safe_curr}",
     ])
+
+    # Only display Original Price when a real numeric MRP is known (never fake 'Higher MRP')
+    if original_price and re.search(r'\d', str(original_price)):
+        safe_orig = html_lib.escape(str(original_price))
+        if safe_orig != safe_curr:
+            lines.append(f"❌ <b>Original Price:</b> <s>{safe_orig}</s>")
+
     if flipkart_price:
-        lines.append(f"📊 <b>Flipkart Price:</b> {flipkart_price}")
+        lines.append(f"📊 <b>Flipkart Price:</b> {html_lib.escape(str(flipkart_price))}")
 
     lines.extend([
-        f"⚡ <b>Status:</b> {status}",
+        f"⚡ <b>Status:</b> {safe_status}",
         f"",
-        f"🛒 <a href='{link}'>👉 Click Here to Buy</a>"
+        f"🛒 <a href='{safe_link}'>👉 Click Here to Buy</a>"
     ])
     caption = "\n".join(lines)
 
@@ -635,13 +714,9 @@ def send_deal_to_telegram(product_name, current_price, original_price, status, l
             res = requests.post(url_photo, data=payload, timeout=15)
             if res.status_code == 200 and res.json().get("ok"):
                 return True
-            # If Telegram returned an error specifically about the photo, fall back to text
-            try:
-                err_data = res.json()
-                if "PHOTO" not in err_data.get("description", "").upper() and "IMAGE" not in err_data.get("description", "").upper():
-                    return False
-            except Exception:
-                pass
+            if res.status_code == 429:
+                return False
+            # Fall back cleanly to text if Telegram cannot fetch/render image_url
         except requests.exceptions.Timeout:
             # Telegram received the photo request and is processing; do not double-send text!
             return True
@@ -716,16 +791,20 @@ def scan_channel_deals(channel_username, deep=False):
             if not text_div:
                 continue
 
-            raw_text = text_div.text.strip()
+            raw_text = text_div.get_text("\n").strip()
 
             product_links = []
+            seen_links = set()
             for a in text_div.find_all("a", href=True):
-                href = a["href"]
-                if "t.me/" in href.lower():
+                href = a["href"].strip()
+                if not href or href.startswith("?") or "t.me/" in href.lower():
+                    continue
+                if href in seen_links:
                     continue
                 if any(domain in href.lower() for domain in [
-                    "amazon", "amzn", "flipkart", "fkrt", "bit.ly", "cutt.ly", "cutlly", "link.", "tinyurl", "ajiio", "myntr"
+                    "amazon", "amzn", "flipkart", "fkrt", "bit.ly", "cutt.ly", "cutlly", "link.", "tinyurl", "ajiio", "ajio", "myntr"
                 ]):
+                    seen_links.add(href)
                     product_links.append(href)
 
             if not product_links:
@@ -738,18 +817,43 @@ def scan_channel_deals(channel_username, deep=False):
                 if m:
                     img_url = m.group(1)
 
-            current_price, original_price = extract_prices(raw_text)
-            short_name = clean_product_name(raw_text)
+            text_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+            fallback_cp, fallback_op = extract_prices(raw_text)
+            fallback_name = clean_product_name(raw_text)
+            fallback_pct_m = re.search(r'(?:upto|up\s*to|flat|min(?:imum)?)?\s*\d{2}\s*%\s*off', raw_text, re.IGNORECASE)
+            fallback_pct = fallback_pct_m.group(0).strip().title() if fallback_pct_m else None
 
-            deals.append({
-                "post_id": post_id,
-                "raw_text": raw_text,
-                "product_name": short_name,
-                "current_price": current_price,
-                "original_price": original_price,
-                "raw_link": product_links[0],
-                "image_url": img_url
-            })
+            for idx, link_href in enumerate(product_links[:6]):
+                # Use the local line context around this link when a post lists multiple products
+                local_snippet = raw_text
+                for i, ln in enumerate(text_lines):
+                    if link_href in ln:
+                        prev_ln = text_lines[i - 1] if i > 0 and "http" not in text_lines[i - 1].lower() else ""
+                        local_snippet = f"{prev_ln} {ln}".strip()
+                        break
+
+                current_price, original_price = extract_prices(local_snippet)
+                if not current_price:
+                    if fallback_pct:
+                        current_price = fallback_pct
+                    else:
+                        current_price, original_price = fallback_cp, fallback_op
+                elif not original_price:
+                    original_price = fallback_op
+
+                short_name = clean_product_name(local_snippet) or fallback_name
+                sub_post_id = post_id if idx == 0 else f"{post_id}#{idx}"
+                combined_text = local_snippet if (len(local_snippet) > 15 and ("%" in local_snippet or current_price)) else raw_text
+
+                deals.append({
+                    "post_id": sub_post_id,
+                    "raw_text": combined_text,
+                    "product_name": short_name,
+                    "current_price": current_price,
+                    "original_price": original_price,
+                    "raw_link": link_href,
+                    "image_url": img_url
+                })
 
     except Exception:
         pass
@@ -1012,16 +1116,16 @@ def run_deal_engine(once=False, limit=None, deep=True):
                 raw_link = d["raw_link"]
                 aff_link, item_id, store_type = convert_to_affiliate(raw_link)
 
-                # Reject non-store links and generic search/category spam (/s?k=, /pr?)
-                if store_type == "other" or not item_id:
-                    mark_as_posted(post_dedup, "Ignored_SearchOrNonProduct", raw_link, aff_link)
+                if store_type == "other":
+                    mark_as_posted(post_dedup, "Ignored_NonStore", raw_link, aff_link)
                     continue
 
-                id_key = f"{store_type.upper()}_{item_id}"
-                if id_key in seen_in_batch or is_already_posted(id_key):
-                    mark_as_posted(post_dedup, "Ignored_DuplicateID", raw_link, aff_link)
-                    continue
-                seen_in_batch.add(id_key)
+                if item_id:
+                    id_key = f"{store_type.upper()}_{item_id}"
+                    if id_key in seen_in_batch or is_already_posted(id_key):
+                        mark_as_posted(post_dedup, "Ignored_DuplicateID", raw_link, aff_link)
+                        continue
+                    seen_in_batch.add(id_key)
 
                 product_name = d["product_name"]
                 current_price = d["current_price"]
@@ -1029,7 +1133,20 @@ def run_deal_engine(once=False, limit=None, deep=True):
                 img_url = d["image_url"]
                 is_available = True
 
-                if store_type == "amazon":
+                # Detect brand early so curated multi-product brand collections can pass cleanly
+                detected_brand = detect_reputable_brand(d["raw_text"], product_name)
+
+                # Multi-product collection links (no single item_id) are allowed ONLY for trusted brands with explicit offer info
+                if not item_id:
+                    has_offer = bool(re.search(r'(?:\d+\s*%\s*off|₹|\brs\.?|\bstarts?\s*@)', d["raw_text"], re.IGNORECASE))
+                    if not detected_brand or not has_offer or any(b in d["raw_text"].lower() for b in BLOCKED_BRANDS):
+                        mark_as_posted(post_dedup, "Ignored_UnbrandedCollection", raw_link, aff_link)
+                        continue
+                    pct_m = re.search(r'(?:upto|up\s*to|flat|min(?:imum)?)?\s*(\d{2}\s*%\s*off)', d["raw_text"], re.IGNORECASE)
+                    if not current_price and pct_m:
+                        current_price = pct_m.group(0).strip().title()
+
+                if store_type == "amazon" and item_id:
                     product_name, current_price, original_price, img_url, is_available = enrich_amazon_deal(
                         asin=item_id,
                         title=product_name,
@@ -1037,18 +1154,26 @@ def run_deal_engine(once=False, limit=None, deep=True):
                         mrp=original_price,
                         img_url=img_url
                     )
+                elif store_type == "flipkart" and item_id:
+                    product_name, current_price, original_price, img_url, is_available = enrich_flipkart_deal(
+                        url=aff_link,
+                        title=product_name,
+                        current_price=current_price,
+                        mrp=original_price,
+                        img_url=img_url
+                    )
 
-                # Skip out-of-stock products or deals without a verified numeric price
+                # Skip out-of-stock products or deals without a verified price/offer
                 if not is_available or not current_price or not re.search(r'\d', str(current_price)):
                     mark_as_posted(post_dedup, "Ignored_OutOfStockOrNoPrice", raw_link, aff_link)
                     continue
 
-                # Quality Check 1: Skip unbranded / small-brand clothing & footwear
+                # Quality Check 1: Skip blocked brands & unbranded / small-brand clothing & footwear
                 if is_small_brand_apparel(d["raw_text"], product_name):
                     mark_as_posted(post_dedup, "Ignored_SmallBrandApparel", raw_link, aff_link)
                     continue
 
-                # Detect brand for highlighting
+                # Refresh brand detection after title enrichment
                 detected_brand = detect_reputable_brand(d["raw_text"], product_name)
 
                 # Quality Check 2: Valid 2-3 word product title
@@ -1057,9 +1182,12 @@ def run_deal_engine(once=False, limit=None, deep=True):
                     continue
 
                 # Quality Check 3: Reject weak discounts (<35%) unless explicit glitch/loot alert
+                cp_num = None
                 try:
-                    cp_num = float(re.sub(r'[^\d.]', '', str(current_price)))
-                    if original_price and re.search(r'\d', str(original_price)):
+                    cp_m = re.search(r'[\d,]+(?:\.\d+)?', str(current_price))
+                    if cp_m:
+                        cp_num = float(cp_m.group(0).replace(",", ""))
+                    if cp_num is not None and "%" not in str(current_price) and original_price and re.search(r'\d', str(original_price)):
                         mp_num = float(re.sub(r'[^\d.]', '', str(original_price)))
                         if mp_num > 0 and ((mp_num - cp_num) / mp_num) * 100 < 35:
                             if not any(k in d["raw_text"].lower() for k in ("glitch", "mistake", "mismatch", "loot")):
@@ -1078,7 +1206,7 @@ def run_deal_engine(once=False, limit=None, deep=True):
 
                 # Exact Flipkart Price Comparison (only if same product, quantity & size found)
                 flipkart_price = None
-                if store_type == "amazon":
+                if store_type == "amazon" and item_id:
                     flipkart_price = find_exact_flipkart_price(
                         brand=detected_brand,
                         product_title=product_name,
